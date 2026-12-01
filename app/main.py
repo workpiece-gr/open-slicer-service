@@ -25,6 +25,7 @@ from .api_guard import ApiGuard, GuardLimits, bounded_setting
 from .fdm_geometry_stability import source_is_rod_like
 from .native_supervisor import NativeError, NativeSupervisor
 from .printers import AUTO, PrinterConfigError, PrinterRegistry, RoutingDecision, RoutingError, load_registry, route_printer
+from .print_settings import PrintSettingError, advertised, apply_settings, effective_settings, requested_settings
 from .project_builder import (
     build_project_command,
     inspect_project_3mf,
@@ -348,6 +349,7 @@ def health() -> dict:
         "slice_authenticated": bool(WORKPIECE_PROJECT_API_TOKEN),
         "slice_api": {"authenticated": bool(WORKPIECE_PROJECT_API_TOKEN)},
         "queue": queue_status(),
+        "print_settings": advertised(),
         "printers": PRINTERS.public()["printers"],
         "routing": PRINTERS.public()["routing"],
         "project_3mf": {
@@ -425,6 +427,7 @@ def build_process_profile(
     project_reopen_safe: bool = False,
     single_colour_project: bool = False,
     nozzle_diameter_mm: float | None = None,
+    settings: dict | None = None,
 ) -> dict:
     try:
         profile = json.loads(base_path.read_text(encoding="utf-8"))
@@ -443,6 +446,7 @@ def build_process_profile(
             "sparse_infill_density": "20%",
         }
     )
+    apply_settings(profile, settings or {})
     if nozzle_diameter_mm is not None:
         absolute = absolute_first_layer_line_width(profile, nozzle_diameter_mm)
         if absolute is not None:
@@ -570,7 +574,14 @@ def printer_profile_sources(printer: str, material: str, job: Path) -> tuple[Pat
     return machine_path, ENDER_GENERIC_PROCESS, filament_path
 
 
-def project_profile_paths(printer: str, material: str, job: Path, quality: str, strength: str) -> tuple[Path, Path, Path]:
+def checked_settings(material: str, **values) -> dict:
+    try:
+        return requested_settings(material, **values)
+    except PrintSettingError as exc:
+        raise api_error(422, "INVALID_PARAMETER", str(exc)) from exc
+
+
+def project_profile_paths(printer: str, material: str, job: Path, quality: str, strength: str, settings: dict | None = None) -> tuple[Path, Path, Path]:
     machine_path, process_base, filament_path = printer_profile_sources(printer, material, job)
 
     process_path = job / "project-process.json"
@@ -585,6 +596,7 @@ def project_profile_paths(printer: str, material: str, job: Path, quality: str, 
         project_reopen_safe=True,
         single_colour_project=True,
         nozzle_diameter_mm=machine_nozzle_diameter_mm(machine_path),
+        settings=settings,
     )
     return machine_path, process_path, filament_path
 
@@ -847,6 +859,11 @@ async def build_project(
     printer: Annotated[str, Form()] = "auto",
     verify: Annotated[bool, Form()] = True,
     response_mode: Annotated[str, Form()] = "json",
+    wall_loops: Annotated[int | None, Form()] = None,
+    sparse_infill_density: Annotated[int | None, Form()] = None,
+    sparse_infill_pattern: Annotated[str | None, Form()] = None,
+    top_shell_layers: Annotated[int | None, Form()] = None,
+    bottom_shell_layers: Annotated[int | None, Form()] = None,
 ) -> dict | Response:
     if material not in MATERIALS:
         raise api_error(422, "INVALID_PARAMETER", f"material must be one of: {', '.join(MATERIALS)}")
@@ -854,6 +871,7 @@ async def build_project(
         raise api_error(422, "INVALID_PARAMETER", f"quality must be one of: {', '.join(QUALITY)}")
     if strength not in STRENGTH:
         raise api_error(422, "INVALID_PARAMETER", f"strength must be one of: {', '.join(STRENGTH)}")
+    settings = checked_settings(material, wall_loops=wall_loops, sparse_infill_density=sparse_infill_density, sparse_infill_pattern=sparse_infill_pattern, top_shell_layers=top_shell_layers, bottom_shell_layers=bottom_shell_layers)
     if quantity < 1 or quantity > MAX_PROJECT_QUANTITY:
         raise api_error(422, "INVALID_PARAMETER", f"quantity must be between 1 and {MAX_PROJECT_QUANTITY}")
     if response_mode not in {"json", "binary"}:
@@ -876,7 +894,7 @@ async def build_project(
         decision = route(printer, material, inspection["dimensions_mm"])
         selected_printer = decision.printer.key
         printer_record = PROJECT_PRINTERS[selected_printer]
-        machine_path, process_path, filament_path = project_profile_paths(selected_printer, material, job, quality, strength)
+        machine_path, process_path, filament_path = project_profile_paths(selected_printer, material, job, quality, strength, settings)
         project_path = job / "workpiece-production.3mf"
         env = isolated_orca_env(job)
 
@@ -1042,6 +1060,7 @@ async def build_project(
                 "arrangement": "orca_auto",
                 "verification_requested": verify,
                 "response_mode": response_mode,
+                **settings,
             },
             "profiles": {
                 "machine": {
@@ -1069,6 +1088,9 @@ async def build_project(
             "verification": verification,
             "warnings": project_warnings,
         }
+        if settings:
+            # Only for a caller that chose settings: the reply to the others keeps its shape.
+            payload["effective_process"] = effective_settings(json.loads(process_path.read_text(encoding="utf-8")))
         if response_mode == "binary":
             compact_inspection = {
                 "instance_count": project_inspection["instance_count"],
@@ -1085,6 +1107,7 @@ async def build_project(
                 },
                 "printer": payload["printer"],
                 "request": payload["request"],
+                **({"effective_process": payload["effective_process"]} if settings else {}),
                 "profiles": payload["profiles"],
                 "project": {
                     "filename": payload["project"]["filename"],
@@ -1149,6 +1172,11 @@ async def slice_model(
     preoriented: Annotated[bool, Form()] = False,
     printer: Annotated[str, Form()] = AUTO,
     preview: Annotated[str, Form()] = "moves",
+    wall_loops: Annotated[int | None, Form()] = None,
+    sparse_infill_density: Annotated[int | None, Form()] = None,
+    sparse_infill_pattern: Annotated[str | None, Form()] = None,
+    top_shell_layers: Annotated[int | None, Form()] = None,
+    bottom_shell_layers: Annotated[int | None, Form()] = None,
 ) -> dict:
     """Per-part quote slice. Routes through the same printer rule as /v1/project.
     Authentication and admission happened in the ApiGuard before the body was read."""
@@ -1158,6 +1186,7 @@ async def slice_model(
         raise api_error(422, "INVALID_PARAMETER", f"quality must be one of: {', '.join(QUALITY)}")
     if strength not in STRENGTH:
         raise api_error(422, "INVALID_PARAMETER", f"strength must be one of: {', '.join(STRENGTH)}")
+    settings = checked_settings(material, wall_loops=wall_loops, sparse_infill_density=sparse_infill_density, sparse_infill_pattern=sparse_infill_pattern, top_shell_layers=top_shell_layers, bottom_shell_layers=bottom_shell_layers)
     if preview not in PREVIEW_MODES:
         raise api_error(422, "INVALID_PARAMETER", f"preview must be one of: {', '.join(PREVIEW_MODES)}")
     filename = file.filename or "upload.stl"
@@ -1192,6 +1221,7 @@ async def slice_model(
             str(material_profile["label"]),
             automatic_supports=True,
             nozzle_diameter_mm=machine_nozzle_diameter_mm(machine_path),
+            settings=settings,
         )
         env = isolated_orca_env(job)
         # OrcaSlicer 2.5.0 turned the CLI arranger's --allow-rotations default off
@@ -1289,14 +1319,14 @@ async def slice_model(
                 "preoriented": preoriented,
                 "printer": printer,
                 "preview": preview,
+                **settings,
             },
             "source": {"sha256": sha256_file(input_path), "inspection": inspection},
             "printer": printer_payload(decision),
             "effective_process": {
                 "material": material_profile["label"],
                 "layer_height_mm": float(effective["layer_height"]),
-                "wall_loops": int(effective["wall_loops"]),
-                "infill_percent": 20,
+                **effective_settings(effective),
                 "supports": "automatic",
                 "support_type": effective.get("support_type"),
                 "printer": selected_printer,

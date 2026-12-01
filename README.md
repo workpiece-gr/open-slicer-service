@@ -73,7 +73,7 @@ curl -H "Authorization: Bearer local-dev-token" \
   http://localhost:8080/v1/slice
 ```
 
-Quality controls layer height; strength controls wall count. Infill remains fixed at 20% so the two controls stay independent. Supports are automatic tree supports, the same setting the project path uses, and the result reports `summary.support_grams` and `summary.supports_used` from the exact G-code roles.
+Quality controls layer height; strength controls wall count. Without further fields infill is 20% and the top and bottom shells come from the material's process profile. Supports are automatic tree supports, the same setting the project path uses, and the result reports `summary.support_grams` and `summary.supports_used` from the exact G-code roles.
 
 Supported material keys are `pla`, `petg`, `pctg`, `abs`, `tpu` (98A), `asa`, `pc`, `abs-cf`, `asa-cf`, `pa-cf`, `petg-cf`, `tpu-58d` and `tpu-85a`; their sources are recorded in `profiles/filament-sources.json`.
 
@@ -85,6 +85,20 @@ Supported material keys are `pla`, `petg`, `pctg`, `abs`, `tpu` (98A), `asa`, `p
 | Prototype | 2 walls |
 | Functional | 3 walls |
 | Load bearing | 5 walls |
+
+### Optional print settings
+
+`/v1/slice` and `/v1/project` also take these form fields. Each one stands alone; a field that is not sent keeps the behaviour above.
+
+| Field | Accepted | Effect |
+|---|---|---|
+| `wall_loops` | 2-8 | replaces the strength tier's wall count |
+| `sparse_infill_density` | 10-100 (percent); TPU materials 10-50 | replaces the 20% default; at 100 the pattern is set to `zig-zag` |
+| `sparse_infill_pattern` | `gyroid`; not for TPU materials | replaces the profile's pattern |
+| `top_shell_layers` | 2-15 | exact top layer count (the profile's minimum top thickness is set to 0) |
+| `bottom_shell_layers` | 2-15 | exact bottom layer count (the profile's minimum bottom thickness is set to 0) |
+
+A value outside these limits is refused with `422 INVALID_PARAMETER` before OrcaSlicer runs. `/health` lists the limits under `print_settings`. The reply echoes each field that was sent under `request`, and `effective_process` reports the walls, infill, pattern and shells that were used (`/v1/project` includes `effective_process` only when a field was sent).
 
 Unit tests run without OrcaSlicer: `pip install -r requirements.txt pytest httpx && PYTHONPATH=. pytest -q` (the API tests use `tests/fake_orca.py` as the engine).
 
