@@ -144,6 +144,33 @@ jobs:
           print(json.dumps({"quote": {k: summary[k] for k in ("print_time_seconds", "filament_grams", "support_grams", "layer_count")}, "printers": list(health.get("printers", {}))}, indent=2))
           PY
 
+      - name: Slice the cube with chosen print settings
+        run: |
+          set -e
+          slice() {
+            curl --fail-with-body --max-time 240 \
+              -H "Authorization: Bearer ci-project-token" \
+              -F file=@/tmp/workpiece-cube.stl -F preview=none -F quality=balanced "$@"
+          }
+          slice -F material=pla -F wall_loops=4 -F sparse_infill_density=30 -F sparse_infill_pattern=gyroid \
+            -F top_shell_layers=6 -F bottom_shell_layers=5 http://127.0.0.1:8080/v1/slice -o /tmp/slice-settings.json
+          slice -F material=pla -F sparse_infill_density=100 http://127.0.0.1:8080/v1/slice -o /tmp/slice-solid.json
+          slice -F material=tpu -F sparse_infill_density=50 http://127.0.0.1:8080/v1/slice -o /tmp/slice-flexible.json
+          python - <<'PY'
+          import json
+
+          load = lambda name: json.load(open(f"/tmp/{name}.json", encoding="utf-8"))
+          plain, chosen, solid, flexible = (load(name) for name in ("slice", "slice-settings", "slice-solid", "slice-flexible"))
+          effective = chosen["effective_process"]
+          assert (effective["wall_loops"], effective["infill_percent"], effective["infill_pattern"]) == (4, 30, "gyroid")
+          assert (effective["top_shell_layers"], effective["bottom_shell_layers"]) == (6, 5)
+          assert solid["effective_process"]["infill_pattern"] == "zig-zag"
+          assert flexible["summary"]["filament_grams"] > 0
+          grams = [payload["summary"]["filament_grams"] for payload in (plain, chosen, solid)]
+          assert grams[0] < grams[1] < grams[2], grams
+          print(json.dumps({"filament_grams": grams}))
+          PY
+
       - name: Build and reopen editable project 3MF
         run: |
           set +e
